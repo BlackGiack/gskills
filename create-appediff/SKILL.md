@@ -9,7 +9,7 @@ Build a review in `<repo>/tmp/appediff/`. **Review** gives the main changes firs
 
 ## Scope and prepare
 
-Use one app and language. For a single commit use its parent as base. For a branch use its merge-base with the target branch. For uncommitted work use `WORKTREE` as head. Read the commit message and any supplied PR or ticket for intent.
+Use one app and language. For a single commit use its parent as base. For a branch use its merge-base with the target branch. For uncommitted work use `WORKTREE` as head. Stage new files to include them in the tracked snapshot. Read the commit message and any supplied PR or ticket for intent.
 
 ```bash
 node <skill>/scripts/appediff.mjs --repo <repo> --lang <go|python|ts> \
@@ -18,7 +18,7 @@ node <skill>/scripts/appediff.mjs --repo <repo> --lang <go|python|ts> \
 
 The pipeline uses Node 18+, Graphviz (`dot` and `unflatten`), Python 3.9+, and the language parser. Go requires Go 1.22+. Python syntax must match the parser (`--python "<command>"` overrides its selection). JS/TS uses project TypeScript or `npm install --prefix <skill>/scripts/extract-ts`. Omitted head is HEAD. Omitted base uses the default branch merge-base. Pass `--out <dir>` in both commands for a custom destination.
 
-For Go, include `--collect-coverage` on the first run to measure both endpoints. Otherwise, use the project runner on both endpoints and import the pair as described in [testing](references/testing.md). Start with `.work/review-brief.md`, even when the first build stops on review placeholders. Read the relevant Git diff and assertions instead of opening entire cached models and patches. The pipeline seeds `data/content.js` from the repository's appedia when available (`--appedia <dir>` selects another, `--no-appedia` disables seeding). Check seed provenance and verify its flows and test assessments against the reviewed head. Without a seed, author from the generated template.
+For Go, include `--collect-coverage` on the first run to measure both endpoints. Otherwise, use the project runner on both endpoints and import the pair as described in [testing](references/testing.md). Start with `.work/review-brief.md`, even when the first build stops on review placeholders. Read the relevant Git diff and assertions instead of opening entire cached models and patches. The pipeline seeds `data/content.js` from `appedia/` or a unique tracked site with an accepted baseline. Use `--appedia <dir>` to select a site explicitly or `--no-appedia` to disable seeding. Check seed provenance and verify its flows and test assessments against the reviewed head. Without a seed, author from the generated template.
 
 ## Author and rebuild
 

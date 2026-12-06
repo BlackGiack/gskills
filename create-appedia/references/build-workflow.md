@@ -14,7 +14,7 @@ A legacy site without accepted settings requires explicit `--exclude` (use `""` 
 
 | Language | Command |
 |---|---|
-| Go | `cd <skill>/scripts/extract-go && go run . -root <repo> -out <model.json> [-exclude gen,mocks]` |
+| Go | `cd <skill>/scripts/extract-go && GOWORK=off go run . -root <repo> -out <model.json> [-exclude gen,mocks]` |
 | Python | `python3 <skill>/scripts/extract-python/extract.py --root <repo> [--src src] --out <model.json> [--exclude gen,mocks]` |
 | JS/TS | `node <skill>/scripts/extract-ts/extract.mjs --root <repo> [--src src] --out <model.json> [--exclude generated]` |
 | Terraform | `python3 <skill>/scripts/extract-terraform/extract.py --root <terraform dir> --out <infra.json>` |

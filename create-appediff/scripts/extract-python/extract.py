@@ -204,6 +204,7 @@ def main():
 
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(model, fh, indent=1)
+        fh.write("\n")
     nt = sum(len(p["types"]) for p in model["packages"].values())
     nf = sum(len(p["funcs"]) + len(p["methods"]) for p in model["packages"].values())
     if skipped:

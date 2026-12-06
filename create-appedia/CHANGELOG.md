@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Support Go workspace extraction and dependency discovery across in-repository modules.
+- Collect Go coverage in disposable snapshots with optional setup commands and environment overrides.
+- Use tracked working-tree inputs by default and support grouped test evidence with repeatable file globs.
+- Preserve matching refresh dispositions and terminate accepted baseline JSON with newlines.
 - Add a Test files toggle to the filesystem map.
 - Require current code coverage for completed snapshots and add a coverage check to finalization.
 - Added Presentation and a full-width Explore map switch with an expandable filesystem tree and one scrollable file list per folder. Ctrl+click focuses a folder, and selecting a filename opens its snapshot.

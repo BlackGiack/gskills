@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Support Go workspace extraction and dependency discovery across in-repository modules.
+- Collect Go coverage in disposable snapshots with optional setup commands and environment overrides.
+- Use tracked working-tree inputs by default and support grouped test evidence with repeatable file globs.
+- Discover a unique tracked Appedia with an accepted baseline outside the conventional site directory.
 - Require a coverage delta for completed reviews and collect both Go profiles with `--collect-coverage`.
 - Added a full-width changed-path map with folder rollups and direct file diff links.
 - Added expandable Review topics and on-demand file diff rendering.

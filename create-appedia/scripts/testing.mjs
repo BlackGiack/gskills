@@ -10,6 +10,36 @@ const statuses = new Set(['tested', 'partial', 'not-found', 'unassessed']);
 const methods = new Set(['automated', 'scripted', 'manual']);
 const changes = new Set(['added', 'changed', 'removed', 'unchanged', 'unknown']);
 const fileAt = (side, file) => own(side?.files, file) ? side.files[file] : null;
+export const evidencePaths = evidence => Array.isArray(evidence?.files) ? evidence.files : [evidence?.file, evidence?.base?.file].filter(Boolean);
+
+function groupedSources(evidence, head, base, errors) {
+  const name = `evidence ${evidence.id}`;
+  if (!Array.isArray(evidence.files) || !evidence.files.length || !evidence.files.every(pathOK)
+      || new Set(evidence.files).size !== evidence.files.length) {
+    errors.push(`${name}: files must contain unique repository-relative paths`);
+    return {};
+  }
+  if (['file', 'line', 'endLine', 'base'].some(field => evidence[field] !== undefined)) {
+    errors.push(`${name}: files cannot be combined with a single-file excerpt`);
+  }
+  const sources = [...evidence.files].sort().map(file => {
+    const current = fileAt(head, file), previous = fileAt(base, file);
+    if (head && !current && !previous) errors.push(`${name}: file not present in collected evidence: ${file}`);
+    return { file, source: current?.source ?? null, sha256: current?.sha256 ?? null,
+      baseSource: previous?.source ?? null, baseSha256: previous?.sha256 ?? null };
+  });
+  const currentCount = sources.filter(item => item.sha256).length;
+  const previousCount = sources.filter(item => item.baseSha256).length;
+  const sha256 = head && currentCount ? hash(JSON.stringify(sources.map(item => [item.file, item.sha256]))) : null;
+  let change = 'unknown';
+  if (base && head) {
+    if (!previousCount && currentCount) change = 'added';
+    else if (previousCount && !currentCount) change = 'removed';
+    else if (currentCount && previousCount) change = sources.every(item => item.sha256 === item.baseSha256) ? 'unchanged' : 'changed';
+  }
+  return { sources, sha256, change, changeBasis: change === 'unknown' ? 'unverified' : 'files' };
+}
+
 function excerpt(file, location, where, errors) {
   if (!file || typeof file.source !== 'string') return null;
   const lines = file.source.split('\n');
@@ -47,6 +77,16 @@ export function prepareTesting(authored, snapshot, { flows = {}, packages = {}, 
     if (e.integration !== undefined && !['project', 'fallback'].includes(e.integration)) errors.push(`evidence ${e.id}: invalid integration`);
     if ((e.integration === 'fallback' || e.method === 'scripted') && !text(e.fallbackReason)) errors.push(`evidence ${e.id}: fallbackReason required for ad hoc or fallback checks`);
     if (e.result && (!['passed', 'failed', 'not-run', 'reported', 'unknown'].includes(e.result.status) || (e.result.status === 'passed' && (!text(e.result.command) || !text(e.result.at))))) errors.push(`evidence ${e.id}: result requires a valid status; passed needs command and date`);
+    if (e.files !== undefined) {
+      const group = groupedSources(e, head, base, errors);
+      if (e.change !== undefined && (!changes.has(e.change) || (e.change !== 'unknown' && e.change !== group.change))) errors.push(`evidence ${e.id}: test change ${e.change} is not supported by the collected sources`);
+      const assessmentStale = !!(e.reviewedHash && head && e.reviewedHash !== group.sha256);
+      const resultStale = !!((e.result?.revision && head?.revision && e.result.revision !== head.revision)
+        || (e.result?.fingerprint && head && e.result.fingerprint !== head.fingerprint));
+      if (assessmentStale) warnings.push(`evidence ${e.id} sources changed since review; linked scenarios need reassessment`);
+      if (resultStale) warnings.push(`evidence ${e.id} execution is from a different endpoint; source relevance remains a separate assessment`);
+      return { ...e, ...group, assessmentStale, resultStale, stale: assessmentStale || resultStale };
+    }
     const now = fileAt(head, e.file), before = fileAt(base, e.base?.file || e.file);
     if (e.base?.file && !pathOK(e.base.file)) errors.push(`evidence ${e.id}: invalid base file`);
     if (head && e.file && !now && !(isDiff && before)) errors.push(`evidence ${e.id}: file not present in collected evidence: ${e.file}`);
@@ -127,8 +167,8 @@ export function prepareTesting(authored, snapshot, { flows = {}, packages = {}, 
     const endpointMatches = sameRevision(c.revision, snapshot?.[side]?.revision);
     const revMatches = !expected || sameRevision(c.revision, expected);
     const modelMatches = !!fingerprints[side] && fingerprints[side] === snapshot?.[side]?.fingerprint;
-    const eligible = !!(modelMatches && endpointMatches && snapshot?.[side]?.fingerprint && c.fingerprint === snapshot[side].fingerprint && revMatches);
-    coverage[side] = { ...c, eligible, reason: eligible ? '' : 'Profile provenance is not bound to this model endpoint. Recollect through prepare/appediff, or supply matching extraction provenance; no percentage or delta is inferred.' };
+    const eligible = !!(c.result !== 'failed' && modelMatches && endpointMatches && snapshot?.[side]?.fingerprint && c.fingerprint === snapshot[side].fingerprint && revMatches);
+    coverage[side] = { ...c, eligible, reason: eligible ? '' : c.result === 'failed' ? 'Coverage execution failed.' : 'Profile provenance is not bound to this model endpoint. Recollect through prepare/appediff, or supply matching extraction provenance; no percentage or delta is inferred.' };
   }
   const sameEnvironment = coverage.base?.environment && coverage.head?.environment && JSON.stringify(Object.entries(coverage.base.environment).sort()) === JSON.stringify(Object.entries(coverage.head.environment).sort());
   const comparable = !!(sameEnvironment && coverage.base?.toolchain && coverage.base.toolchain === coverage.head?.toolchain && coverage.base?.eligible && coverage.head?.eligible && coverage.base.metric === coverage.head.metric && coverage.base.mode === coverage.head.mode && coverage.base.scope === coverage.head.scope && coverage.base.result === 'passed' && coverage.head.result === 'passed');
@@ -140,7 +180,7 @@ export function seedTesting(testing, flows, changedFiles = [], changedRefs = [])
   if (!testing) return undefined;
   const touched = new Set(changedFiles);
   const evidence = new Map((testing.evidence || []).map(e => [e.id, e]));
-  const features = (testing.features || []).filter(f => (f.scenarios || []).some(s => [...(f.sources?.refs || []), ...(s.sources?.refs || [])].some(ref => changedRefs.some(ch => ch === ref || ch.startsWith(ref + '.'))) || (s.flows || []).some(id => own(flows, id)) || [...(f.sources?.files || []), ...(s.sources?.files || []), ...(s.evidence || []).map(id => evidence.get(id)?.file)].some(file => touched.has(file))));
+  const features = (testing.features || []).filter(f => (f.scenarios || []).some(s => [...(f.sources?.refs || []), ...(s.sources?.refs || [])].some(ref => changedRefs.some(ch => ch === ref || ch.startsWith(ref + '.'))) || (s.flows || []).some(id => own(flows, id)) || [...(f.sources?.files || []), ...(s.sources?.files || []), ...(s.evidence || []).flatMap(id => evidencePaths(evidence.get(id)))].some(file => touched.has(file))));
   const evidenceIds = new Set(features.flatMap(f => (f.scenarios || []).flatMap(s => s.evidence || [])));
   const captures = new Set(features.flatMap(f => (f.scenarios || []).flatMap(s => s.captures || [])));
   for (const capture of testing.captures || []) if (captures.has(capture.id)) for (const id of capture.evidence || []) evidenceIds.add(id);

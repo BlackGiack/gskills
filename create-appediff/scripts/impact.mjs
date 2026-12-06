@@ -1,9 +1,10 @@
 // Shared appedia/appediff indexing, model comparison and source fingerprint helpers.
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { execFileSync } from "node:child_process";
 import vm from "node:vm";
+import { evidencePaths } from "./testing.mjs";
 
 export const sha = value => createHash("sha256").update(value).digest("hex");
 export const readContent = path => {
@@ -108,7 +109,7 @@ export function makeIndex(content, model, infra = null) {
     const featureFiles = new Set(feature.sources?.files || []);
     for (const scenario of feature.scenarios || []) {
       const files = new Set([...(scenario.sources?.files || []), ...(feature.sources?.files || [])]);
-      for (const id of scenario.evidence || []) { const e = evidenceById.get(id); if (e?.file) files.add(e.file); if (e?.base?.file) files.add(e.base.file); }
+      for (const id of scenario.evidence || []) for (const file of evidencePaths(evidenceById.get(id))) files.add(file);
       for (const id of scenario.captures || []) { const c = captureById.get(id); if (c?.file) files.add(c.file); }
       for (const id of scenario.flows || []) for (const file of items.find(i => i.kind === "flow" && i.id === id)?.files || []) files.add(file);
       for (const file of files) featureFiles.add(file);
@@ -117,6 +118,30 @@ export function makeIndex(content, model, infra = null) {
     add("test-feature", feature.id, { ...feature, sources: { ...(feature.sources || {}), files: [...featureFiles] } });
   }
   return { version: 1, items: items.sort((a, b) => `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`)), digest: sha(JSON.stringify(items)) };
+}
+
+export function trackedPaths(root) {
+  try {
+    execFileSync("git", ["-C", root, "rev-parse", "--show-prefix"], { stdio: "ignore" });
+  } catch {
+    return null;
+  }
+  const paths = execFileSync("git", ["-C", root, "ls-files", "--cached", "-z"], {
+    encoding: "utf8", maxBuffer: 1 << 28
+  });
+  return [...new Set(paths.split("\0").filter(Boolean))].sort();
+}
+
+export function copyTracked(root, destination, paths, ignored = []) {
+  const resolvedRoot = realpathSync(root);
+  for (const path of paths) {
+    if (ignored.some(prefix => prefix && (path === prefix || path.startsWith(prefix + "/")))) continue;
+    const source = join(resolvedRoot, path);
+    if (!existsSync(source) || !lstatSync(source).isFile() || realpathSync(source) !== source) continue;
+    const target = join(destination, path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, readFileSync(source), { mode: lstatSync(source).mode });
+  }
 }
 
 export function inventory(root, { exclude = [], output = "appedia", outputExtra = [], snapshot = false } = {}) {
@@ -128,18 +153,18 @@ export function inventory(root, { exclude = [], output = "appedia", outputExtra 
   const excluded = path => prefixes.some(prefix => path === prefix || path.startsWith(prefix + "/"))
     || path.split("/").some(part => ignored.has(part));
   const files = [];
+  const resolvedRoot = realpathSync(root);
   const addFile = rel => {
     const norm = rel.split(sep).join("/");
     if (excluded(norm)) return;
-    const abs = join(root, rel);
-    if (existsSync(abs) && lstatSync(abs).isFile()) files.push([norm, sha(readFileSync(abs))]);
+    const abs = join(resolvedRoot, rel);
+    if (existsSync(abs) && lstatSync(abs).isFile() && realpathSync(abs) === abs) files.push([norm, sha(readFileSync(abs))]);
   };
-  if (!snapshot) try {
-    // git -C runs from root, so ls-files paths are already relative to this tree.
-    const listed = execFileSync("git", ["-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    for (const rel of listed.split("\0").filter(Boolean)) addFile(rel);
+  const tracked = snapshot ? null : trackedPaths(root);
+  if (tracked) {
+    for (const path of tracked) addFile(path);
     return Object.fromEntries(files.sort(([a], [b]) => a.localeCompare(b)));
-  } catch { /* non-Git source tree */ }
+  }
   const addTree = dir => {
     for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const abs = join(dir, ent.name), rel = relative(root, abs).split(sep).join("/");

@@ -2,11 +2,11 @@
 //
 //   node files.mjs --repo <repo> --base <rev> --head <rev | WORKTREE> --out files.json
 //
-// --head WORKTREE diffs the working tree (staged, unstaged and untracked files) against base;
+// --head WORKTREE diffs the working tree (tracked files with staged and unstaged changes) against base;
 // --ignore <dir> leaves out a directory of the repo (the appediff's own output).
 // Output: { base, head, subject, files: [{ path, old, status: A|D|M|R, adds, dels, binary,
 // hunks: [{ h, o, n, lines: [[op, text]] }] }] }
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
@@ -62,19 +62,8 @@ function parse(raw) {
 
 const range = worktree ? [args.base] : [args.base, args.head];
 const files = parse(git("diff", ...DIFF, "--raw", "-z", "--patch", ...range));
-if (worktree) {
-  for (const path of git("ls-files", "-o", "--exclude-standard", "-z").split("\0").filter(Boolean)) {
-    if (ignored(path)) continue;
-    const r = spawnSync("git", ["-C", args.repo, "diff", "--no-index", ...DIFF, "--", "/dev/null", path], { maxBuffer: 1 << 28 });
-    if (r.error) throw r.error;
-    if (r.status !== 1) throw new Error(`cannot diff untracked file ${JSON.stringify(path)}: ${r.stderr.toString().trim()}`);
-    const file = { path, status: "A", adds: 0, dels: 0, hunks: [] };
-    readHunks(r.stdout.toString(), file);
-    files.push(file);
-  }
-}
 files.sort((a, b) => a.path.localeCompare(b.path));
 const sha = r => git("rev-parse", "--short", r).trim();
 const subject = worktree ? "Uncommitted changes" : git("log", "-1", "--format=%s", args.head).trim();
-writeFileSync(args.out, JSON.stringify({ base: sha(args.base), head: worktree ? "working tree" : sha(args.head), subject, files }));
+writeFileSync(args.out, JSON.stringify({ base: sha(args.base), head: worktree ? "working tree" : sha(args.head), subject, files }) + "\n");
 console.log(`${files.length} files, +${files.reduce((s, x) => s + x.adds, 0)} −${files.reduce((s, x) => s + x.dels, 0)} -> ${args.out}`);

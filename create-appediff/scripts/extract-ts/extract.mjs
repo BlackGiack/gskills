@@ -30,7 +30,7 @@ const root = resolve(args.root);
 const out = args.out || "model.json";
 
 function loadTS() {
-  for (const from of [join(root, "package.json"), join(dirname(new URL(import.meta.url).pathname), "package.json")]) {
+  for (const from of [join(args["typescript-root"] || root, "package.json"), join(dirname(new URL(import.meta.url).pathname), "package.json")]) {
     try { return createRequire(from)("typescript"); } catch { /* try the next */ }
   }
   console.error(`typescript not found. Run once:  npm install --prefix ${dirname(new URL(import.meta.url).pathname)}`);
@@ -382,7 +382,7 @@ const seenRel = new Set();
 model.relations = model.relations.filter(r => { const k = `${r.from}>${r.to}>${r.kind}>${r.via || ""}`; if (seenRel.has(k)) return false; seenRel.add(k); return true; })
   .sort((a, b) => (a.from + a.to + a.kind).localeCompare(b.from + b.to + b.kind));
 for (const k of Object.keys(model.usedBy)) model.usedBy[k] = [...new Set(model.usedBy[k])].sort();
-writeFileSync(out, JSON.stringify(model, null, 1));
+writeFileSync(out, JSON.stringify(model, null, 1) + "\n");
 const count = (f) => Object.values(model.packages).reduce((s, p) => s + f(p), 0);
 const comps = count(p => Object.values(p.types).filter(t => t.kind === "component").length);
 console.log(`${Object.keys(model.packages).length} packages, ${count(p => Object.keys(p.types).length)} types (${comps} components), ${count(p => Object.keys(p.funcs).length + Object.keys(p.methods).length)} funcs/methods, ${model.relations.length} relations -> ${out}`);

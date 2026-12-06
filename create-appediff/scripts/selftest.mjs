@@ -27,6 +27,8 @@ const run = (cmd, argv, opts = {}) => spawnSync(cmd, argv, { encoding: "utf8", m
 let failures = 0;
 const fail = (what, detail) => { failures++; console.log(`  ✗ ${what}${detail ? "\n    " + String(detail).trim().split("\n").join("\n    ") : ""}`); };
 const ok = what => console.log(`  ✓ ${what}`);
+const workspace = run("node", [join(skill, "tests", "workspace.mjs"), args.jsdom]);
+if (workspace.status === 0) ok(workspace.stdout.trim()); else fail("Go workspace regression", workspace.stderr || workspace.stdout);
 const dependencies = run("python3", [join(skill, "tests", "dependencies.py")]);
 if (dependencies.status === 0) ok("dependency collector tests"); else fail("dependency collector tests", dependencies.stderr || dependencies.stdout);
 
@@ -50,7 +52,8 @@ function makeRepo(name, commitChange) {
   const a = git(repo, "apply", "--index", join(skill, "tests", "changes", name + ".patch"));
   if (a.status !== 0) throw new Error("patch does not apply: " + a.stderr);
   if (commitChange) git(repo, "commit", "-qm", "the change");
-  else git(repo, "reset", "-q");   // unstaged, new files untracked
+  else git(repo, "reset", "-q", "--", ".");
+  if (!commitChange) git(repo, "add", "--intent-to-add", "."); // keep new paths visible without staging contents
   return repo;
 }
 function appediff(repo, c, extra = []) {
@@ -100,16 +103,17 @@ for (const [name, c] of Object.entries(CASES)) {
   ok("appediff.mjs: " + lastLine((r.stdout || "").split("\nopen ")[0]));
   compare(site(repo), expected[name], true);
   smoke(site(repo), requireCoverage);
-  // the same change, uncommitted (--head WORKTREE): deleted and untracked files instead of renames
+  // the same change, uncommitted (--head WORKTREE): tracked edits including new paths
   const wt = makeRepo(name, false);
   useContent(wt, join(skill, "tests", "content", name + ".js"));
+  writeFileSync(join(wt, "private notes.md"), "Untracked scratch");
   const w = appediff(wt, c, ["--base", "main", "--head", "WORKTREE"]);
   if (w.status !== 0) fail("appediff.mjs --head WORKTREE", w.stderr + w.stdout);
   else {
     ok("appediff.mjs --head WORKTREE");
     compare(site(wt), expected[name], false);
     const D = loadModel(site(wt), "diff.js", "APPEDIA_DIFF");
-    if (D.files.some(f => f.path.startsWith("tmp/"))) fail("the site's own files stay out of the diff", D.files.map(f => f.path).join(", "));
+    if (D.files.some(f => f.path.startsWith("tmp/") || f.path === "private notes.md")) fail("the site's own files stay out of the diff", D.files.map(f => f.path).join(", "));
   }
 }
 

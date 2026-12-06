@@ -10,6 +10,8 @@ import re
 import subprocess
 from datetime import datetime, timezone
 
+from go_workspace import modules, workspace
+
 try:
     import tomllib
 except ImportError:
@@ -159,14 +161,14 @@ def source_imports(path, language):
         return []
 
 
-def usage(root, language, rows, files=None, exclude=()):
+def usage(root, language, rows, files=None, exclude=(), module=None):
     extensions = {"go": {".go"}, "ts": {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}, "python": {".py"}}[language]
     directories = None if files is None else {str(Path(f["path"]).parent) for f in files}
     ignored = {".git", "node_modules", "vendor", ".venv", "venv", "__pycache__", "appedia", "appediff", *exclude}
-    for directory, dirs, names in os.walk(root):
+    for directory, dirs, names in os.walk(module or root):
         dirs[:] = sorted(d for d in dirs if d not in ignored and not (Path(directory) / d).is_symlink())
         folder = Path(directory)
-        if folder != root and (folder / ("go.mod" if language == "go" else "package.json")).exists():
+        if folder != (module or root) and (folder / ("go.mod" if language == "go" else "package.json")).exists():
             dirs[:] = []  # one application per manifest
             continue
         if directories is not None and str(folder.relative_to(root)) not in directories:
@@ -228,20 +230,32 @@ def lookup(root, language, row):
     row["status"] = version_status(row["used"], row["latest"])
 
 
-def collect(root, language, files=None, exclude=(), offline=False):
+def collect(root, language, files=None, exclude=(), offline=False, original=None):
     root = Path(root).resolve()
-    rows, notes = direct_dependencies(root, language)
-    usage(root, language, rows, files, exclude)
-    if not offline:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(lambda row: lookup(root, language, row), rows))
+    config = workspace(root) if language == "go" else None
+    member_dirs = modules(root, config, original) if config is not None else [root]
+    rows, notes = [], []
+    for member in member_dirs:
+        rel = member.relative_to(root)
+        if any(part in exclude for part in rel.parts):
+            continue
+        member_rows, member_notes = direct_dependencies(member, language)
+        usage(root, language, member_rows, files, exclude, module=member)
+        if not offline:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(lambda row: lookup(member, language, row), member_rows))
+        for row in member_rows:
+            row["manifest"] = (rel / row["manifest"]).as_posix()
+        rows.extend(member_rows)
+        notes.extend(member_notes)
     return dict(checkedAt=datetime.now(timezone.utc).isoformat(), scope="changed" if files is not None else "project",
-                notes=notes, dependencies=sorted(rows, key=lambda row: (row["name"], row["kind"])))
+                notes=notes, dependencies=sorted(rows, key=lambda row: (row["name"], row["kind"], row["manifest"])))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True)
+    parser.add_argument("--source-root", type=Path)
     parser.add_argument("--lang", required=True, choices=["go", "python", "ts"])
     parser.add_argument("--out", required=True)
     parser.add_argument("--files", help="appediff files.json; scope usage to surviving changed package directories")
@@ -249,6 +263,6 @@ if __name__ == "__main__":
     parser.add_argument("--offline", action="store_true", help="skip package manager queries; latest stays ?")
     args = parser.parse_args()
     files = load_json(Path(args.files))["files"] if args.files else None
-    result = collect(args.root, args.lang, files, args.exclude.split(","), args.offline)
+    result = collect(args.root, args.lang, files, args.exclude.split(","), args.offline, args.source_root)
     Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
     print(f"{len(result['dependencies'])} direct dependencies -> {args.out}")

@@ -80,4 +80,30 @@ assert(index.items.find(x => x.kind === 'test-scenario').files.includes('orders.
 const impact = makeImpact({ before: model, after: model, index, fileChanges: [{ file: 'orders_test.go', status: 'changed' }] });
 assert(impact.items.some(x => x.id === 'test-scenario:orders/place'));
 assert.deepEqual(prepareTesting(undefined, null).errors, []);
+const grouped = structuredClone(authored);
+const group = grouped.evidence[0];
+delete group.file;
+delete group.line;
+delete group.endLine;
+delete group.base;
+delete group.change;
+group.files = ['tests/Read price.bru', 'tests/Update price.bru'];
+const groupedSnapshot = { base: { ...base, files: {} }, head: { ...head, files: {} }, version: 1 };
+for (const file of group.files) {
+  const source = file + '\n';
+  groupedSnapshot.base.files[file] = { source, sha256: sha(source) };
+  groupedSnapshot.head.files[file] = { source, sha256: sha(source) };
+}
+const groupResult = prepare(grouped, groupedSnapshot);
+assert.deepEqual(groupResult.errors, []);
+assert.equal(groupResult.data.evidence[0].change, 'unchanged');
+group.reviewedHash = groupResult.data.evidence[0].sha256;
+group.files.reverse();
+assert.equal(prepare(grouped, groupedSnapshot).data.evidence[0].assessmentStale, false);
+delete groupedSnapshot.head.files[group.files[0]];
+const changedGroup = prepare(grouped, groupedSnapshot).data.evidence[0];
+assert.equal(changedGroup.change, 'changed');
+assert.equal(changedGroup.assessmentStale, true);
+assert.ok(seedTesting(grouped, {}, [group.files[0]]).features.length);
+
 console.log('testing: references, paired sources, unchanged tests, stale evidence, coverage provenance, seeding and refresh associations passed');

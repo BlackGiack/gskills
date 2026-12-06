@@ -1,21 +1,23 @@
 // Prepare, rebuild and finalize an appedia update without replacing its hand-written content.
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, relative, sep, isAbsolute } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import vm from "node:vm";
 import { fileSources } from "./file-sources.mjs";
-import { gitInfo, inventory, inventoryDiff, makeImpact, makeIndex, readContent, sha } from "./impact.mjs";
+import { copyTracked, trackedPaths, gitInfo, inventory, inventoryDiff, makeImpact, makeIndex, readContent, sha } from "./impact.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((out, a, i, all) => a.startsWith("--") ? [...out, [a.slice(2), all[i + 1] !== undefined && !all[i + 1].startsWith("--") ? all[i + 1] : true]] : out, []));
 const skill = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(args.repo || "."), out = resolve(args.out || join(repo, "appedia")), state = join(out, ".maintenance"), pending = join(state, "pending");
+const repo = resolve(args.repo || "."), out = resolve(args.out || join(repo, "appedia")), state = join(out, ".maintenance"), pendingPath = join(state, "pending");
+let pending = pendingPath;
 const contentPath = join(out, "data", "content.js"), baselinePath = join(state, "baseline.json");
 const fail = message => { console.error(message); process.exit(1); };
 const run = (cmd, argv, opts = {}) => {
   const r = spawnSync(cmd, argv, { encoding: "utf8", maxBuffer: 1 << 28, ...opts });
-  if (r.status !== 0) fail(`${cmd} ${argv.join(" ")} failed:\n${r.stderr || r.stdout}`);
+  if (r.status !== 0) throw new Error(`${cmd} ${argv.join(" ")} failed:\n${r.stderr || r.stdout}`);
   return r.stdout || "";
 };
 if (!["prepare", "rebuild", "finalize", "refresh-renderer"].includes(args.action)) fail("usage: node appedia.mjs --action prepare|rebuild|finalize|refresh-renderer --repo <repo> [--out <appedia>] [--lang go|python|ts] [--src dir] [--exclude a,b] [--python command] [--infra dir] [--test-evidence tests.json] [--jsdom dir] [--require-coverage]");
@@ -48,7 +50,9 @@ function settings() {
   for (const [name, value] of [["src", src], ["infra", infra]]) if (value && (isAbsolute(value) || /^[a-zA-Z]:[\\/]/.test(value) || value.replaceAll("\\", "/").split("/").includes(".."))) fail(`${name} must be a repository-relative path`);
   return { language: lang, src, exclude: args.exclude ?? old.exclude ?? "", python, infra };
 }
-const sourceFiles = config => inventory(repo, { output: relative(repo, out).split(sep).join("/"), exclude: config.exclude.split(",").map(s => s.trim()).filter(Boolean) });
+const outputPrefix = relative(repo, out).split(sep).join("/");
+const evidenceOptions = ["--ignore-path", "tmp/appediff", ...(outputPrefix && !outputPrefix.startsWith("../") && outputPrefix !== ".." ? ["--ignore-path", outputPrefix] : [])];
+const sourceFiles = config => inventory(repo, { output: outputPrefix, exclude: config.exclude.split(",").map(s => s.trim()).filter(Boolean) });
 const probe = (cmd, argv) => { const r = spawnSync(cmd, argv, { encoding: "utf8" }); return r.status === 0 ? (r.stdout + r.stderr).trim() : "unavailable"; };
 function toolchain(config) {
   const t = { node: probe("node", ["--version"]), dot: probe("dot", ["-V"]), unflatten: probe("unflatten", ["-V"]) };
@@ -61,28 +65,28 @@ function toolchain(config) {
   return t;
 }
 function toolsFingerprint(config) {
-  const files = ["build.mjs", "file-sources.mjs", "impact.mjs", "appedia.mjs", "dependencies.py", "testing.mjs", "test-evidence.py", config.language === "go" ? "extract-go/main.go" : config.language === "python" ? "extract-python/extract.py" : "extract-ts/extract.mjs"];
+  const files = ["build.mjs", "file-sources.mjs", "impact.mjs", "appedia.mjs", "dependencies.py", "go_workspace.py", "testing.mjs", "test-evidence.py", config.language === "go" ? "extract-go/main.go" : config.language === "python" ? "extract-python/extract.py" : "extract-ts/extract.mjs"];
   if (config.infra) files.push("extract-terraform/extract.py");
   return sha(JSON.stringify(files.map(f => [f, sha(readFileSync(join(skill, f)))])));
 }
-function extract(config) {
+function extract(config, source) {
   mkdirSync(pending, { recursive: true });
-  const codeOut = join(pending, "model.json"), rootArgs = ["--root", repo];
+  const codeOut = join(pending, "model.json"), rootArgs = ["--root", source];
   const srcArgs = config.src ? ["--src", config.src] : [];
   const excludeArgs = config.exclude ? ["--exclude", config.exclude] : [];
-  if (config.language === "go") run("go", ["run", ".", "-root", repo, "-out", codeOut, ...(config.exclude ? ["-exclude", config.exclude] : [])], { cwd: join(skill, "extract-go") });
-  else if (config.language === "ts") run("node", [join(skill, "extract-ts", "extract.mjs"), ...rootArgs, ...srcArgs, "--out", codeOut, ...excludeArgs]);
+  if (config.language === "go") run("go", ["run", ".", "-root", source, "-source-root", repo, "-out", codeOut, ...(config.exclude ? ["-exclude", config.exclude] : [])], { cwd: join(skill, "extract-go"), env: { ...process.env, GOWORK: "off" } });
+  else if (config.language === "ts") run("node", [join(skill, "extract-ts", "extract.mjs"), ...rootArgs, "--typescript-root", repo, ...srcArgs, "--out", codeOut, ...excludeArgs]);
   else {
     let py = config.python ? config.python.split(/\s+/) : ["python3"];
     run(py[0], [...py.slice(1), join(skill, "extract-python", "extract.py"), ...rootArgs, ...srcArgs, "--out", codeOut, ...excludeArgs]);
   }
-  run("python3", [join(skill, "dependencies.py"), "--root", repo, "--lang", config.language, "--out", join(pending, "dependencies.json"), "--exclude", config.exclude || ""]);
+  run("python3", [join(skill, "dependencies.py"), "--root", source, "--source-root", repo, "--lang", config.language, "--out", join(pending, "dependencies.json"), "--exclude", config.exclude || ""]);
   const authoredTests = existsSync(contentPath) ? readContent(contentPath).tests : null;
-  const extraEvidence = [...new Set([...(authoredTests?.evidence || []).map(e => e.file), ...(authoredTests?.captures || []).map(c => c.file)].filter(file => typeof file === "string" && existsSync(join(repo, file))))];
-  run("python3", [join(skill, "test-evidence.py"), "--root", repo, "--out", join(pending, "test-evidence.json"), "--exclude", config.exclude || "", ...extraEvidence.flatMap(file => ["--file", file])]);
+  const extraEvidence = [...new Set([...(authoredTests?.evidence || []).flatMap(e => e.files || [e.file]), ...(authoredTests?.captures || []).map(c => c.file)].filter(file => typeof file === "string" && existsSync(join(repo, file))))];
+  run("python3", [join(skill, "test-evidence.py"), "--root", repo, "--out", join(pending, "test-evidence.json"), "--exclude", config.exclude || "", ...evidenceOptions, ...extraEvidence.flatMap(file => ["--file", file])]);
   const extracted = JSON.parse(readFileSync(codeOut, "utf8"));
   extracted.testFingerprints = { head: JSON.parse(readFileSync(join(pending, "test-evidence.json"), "utf8")).head.fingerprint };
-  writeFileSync(codeOut, JSON.stringify(extracted));
+  writeFileSync(codeOut, JSON.stringify(extracted) + "\n");
   const previousEvidence = join(out, "data", "test-evidence.json");
   if (existsSync(previousEvidence)) {
     const snapshotPath = join(pending, "test-evidence.json");
@@ -90,7 +94,7 @@ function extract(config) {
     fresh.coverage = JSON.parse(readFileSync(previousEvidence, "utf8")).coverage || {};
     writeFileSync(snapshotPath, JSON.stringify(fresh, null, 2) + "\n");
   }
-  if (config.infra) run("python3", [join(skill, "extract-terraform", "extract.py"), "--root", resolve(repo, config.infra), "--out", join(pending, "infra.json")]);
+  if (config.infra) run("python3", [join(skill, "extract-terraform", "extract.py"), "--root", resolve(source, config.infra), "--out", join(pending, "infra.json")]);
   else rmSync(join(pending, "infra.json"), { force: true });
 }
 function settingChanges(current, previous) { return previous ? Object.keys(current).filter(k => current[k] !== previous[k]).map(k => ({ file: `settings:${k}`, status: "changed" })) : []; }
@@ -116,7 +120,7 @@ function build() {
   const { code, infra } = loadModels();
   const candidate = JSON.parse(readFileSync(join(pending, "candidate.json"), "utf8"));
   const inventoryPath = join(pending, "repository-files.json");
-  writeFileSync(inventoryPath, JSON.stringify(candidate.files));
+  writeFileSync(inventoryPath, JSON.stringify(candidate.files) + "\n");
   const argv = [join(skill, "build.mjs"), "--repo", repo, "--file-inventory", inventoryPath, "--model", join(pending, "model.json"), "--content", contentPath, "--out", out];
   if (existsSync(join(pending, "dependencies.json"))) argv.push("--dependencies", join(pending, "dependencies.json"));
   if (args["test-evidence"]) argv.push("--test-evidence", resolve(args["test-evidence"]));
@@ -151,34 +155,100 @@ if (args.action === "refresh-renderer") {
 } else if (args.action === "prepare") {
   const cfg = settings();
   const baseline = existsSync(baselinePath) ? JSON.parse(readFileSync(baselinePath, "utf8")) : null;
-  rmSync(pending, { recursive: true, force: true }); mkdirSync(pending, { recursive: true });
-  const createContent = !existsSync(contentPath);
-  extract(cfg);
-  const { code, infra } = loadModels();
-  if (createContent) {
-    mkdirSync(dirname(contentPath), { recursive: true });
-    const template = readFileSync(join(skill, "..", "assets", "content.template.js"), "utf8");
-    const app = (basename(code.module || repo) || "APP").toUpperCase();
-    const title = (basename(code.module || repo) || "App").replace(/(^|[-_])([a-z])/g, (_, sep, c) => c.toUpperCase());
-    writeFileSync(contentPath, template.replace('app: "<APP>"', `app: ${JSON.stringify(app)}`).replace('title: "<App> Appedia"', `title: ${JSON.stringify(title + " Appedia")}`).replace('language: "<go|python|typescript|javascript>"', `language: ${JSON.stringify(code.language)}`));
+  let previous;
+  try { previous = JSON.parse(readFileSync(join(pending, "impact.json"), "utf8")); }
+  catch (error) {
+    if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
   }
-  const oldModel = baseline ? JSON.parse(readFileSync(join(state, baseline.models.code), "utf8")) : existsSync(join(out, "data", "model.js")) ? loadJs(join(out, "data", "model.js"), "APPEDIA_MODEL") : null;
-  const oldInfra = baseline?.models.infra ? JSON.parse(readFileSync(join(state, baseline.models.infra), "utf8")) : null;
-  const currentInventory = sourceFiles(cfg);
-  const files = baseline?.files ? inventoryDiff(baseline.files, currentInventory) : [];
-  const index = makeIndex(readContent(contentPath), oldModel || code, oldInfra);
-  const emptyModel = { packages: {}, relations: [], dataflow: [] };
-  const report = oldModel ? makeImpact({ before: oldModel, after: code, index, fileChanges: files, infraBefore: oldInfra || (infra ? emptyModel : null), infraAfter: infra || (oldInfra ? emptyModel : null) }) : { version: 1, changes: [], files: [], items: [], legacy: "No prior model exists. This is an initial build, so the impact report has no prior behavior to compare." };
-  for (const setting of settingChanges(cfg, baseline?.settings)) report.items.push({ id: `setting:${setting.file.slice(9)}`, reasons: [`extraction setting changed: ${setting.file.slice(9)}`], disposition: "pending", note: "" });
-  const tools = toolsFingerprint(cfg);
-  if (baseline && baseline.tools !== tools) report.items.push({ id: "tooling", reasons: ["extractor or build tooling changed since the accepted baseline"], disposition: "pending", note: "" });
-  const versions = toolchain(cfg);
-  if (baseline && JSON.stringify(baseline.toolchain) !== JSON.stringify(versions)) report.items.push({ id: "toolchain", reasons: ["runtime or diagram tool version changed since the accepted baseline"], disposition: "pending", note: "" });
-  if (baseline && baseline.contentDigest !== sha(readFileSync(contentPath))) report.items.push({ id: "content", reasons: ["appedia content changed since the accepted baseline"], disposition: "pending", note: "" });
-  if (!baseline && oldModel) report.legacy = "This appedia has no accepted input-file history or raw model. Symbol comparisons use its built model; the first accepted baseline will start complete provenance tracking.";
-  writeFileSync(join(pending, "candidate.json"), JSON.stringify({ version: 1, settings: cfg, tools, toolchain: versions, files: currentInventory, modelDigest: sha(readFileSync(join(pending, "model.json"))), infraDigest: infra ? sha(readFileSync(join(pending, "infra.json"))) : null, reviewItemIds: report.items.map(x => x.id).sort(), git: gitInfo(repo), contentDigest: sha(readFileSync(contentPath)), preparedAt: new Date().toISOString() }, null, 2) + "\n");
-  writeReport(report);
-  console.log(`prepared ${report.items.length} review item(s): ${join(pending, "impact.md")}`);
+  mkdirSync(state, { recursive: true });
+  const scratch = mkdtempSync(join(tmpdir(), "appedia-source-"));
+  pending = mkdtempSync(join(state, "prepare-"));
+  try {
+    const tracked = trackedPaths(repo);
+    const source = tracked ? join(scratch, basename(repo)) : repo;
+    const initialInventory = sourceFiles(cfg);
+    if (tracked) {
+      mkdirSync(source);
+      copyTracked(repo, source, tracked, [outputPrefix, "tmp/appediff"]);
+      if (JSON.stringify(initialInventory) !== JSON.stringify(inventory(source, { snapshot: true, output: outputPrefix, exclude: cfg.exclude.split(",").map(s => s.trim()).filter(Boolean) }))) {
+        throw new Error("application inputs changed while copying the snapshot; run prepare again");
+      }
+    }
+    const createContent = !existsSync(contentPath);
+    extract(cfg, source);
+    const { code, infra } = loadModels();
+    if (createContent) {
+      mkdirSync(dirname(contentPath), { recursive: true });
+      const template = readFileSync(join(skill, "..", "assets", "content.template.js"), "utf8");
+      const app = (basename(code.module || repo) || "APP").toUpperCase();
+      const title = (basename(code.module || repo) || "App").replace(/(^|[-_])([a-z])/g, (_, sep, c) => c.toUpperCase());
+      writeFileSync(contentPath, template.replace('app: "<APP>"', `app: ${JSON.stringify(app)}`).replace('title: "<App> Appedia"', `title: ${JSON.stringify(title + " Appedia")}`).replace('language: "<go|python|typescript|javascript>"', `language: ${JSON.stringify(code.language)}`));
+    }
+    const oldModel = baseline ? JSON.parse(readFileSync(join(state, baseline.models.code), "utf8")) : existsSync(join(out, "data", "model.js")) ? loadJs(join(out, "data", "model.js"), "APPEDIA_MODEL") : null;
+    const oldInfra = baseline?.models.infra ? JSON.parse(readFileSync(join(state, baseline.models.infra), "utf8")) : null;
+    const currentInventory = sourceFiles(cfg);
+    if (JSON.stringify(currentInventory) !== JSON.stringify(initialInventory)) throw new Error("application inputs changed during prepare; run prepare again");
+    const files = baseline?.files ? inventoryDiff(baseline.files, currentInventory) : [];
+    const index = makeIndex(readContent(contentPath), oldModel || code, oldInfra);
+    const emptyModel = { packages: {}, relations: [], dataflow: [] };
+    const report = oldModel ? makeImpact({ before: oldModel, after: code, index, fileChanges: files, infraBefore: oldInfra || (infra ? emptyModel : null), infraAfter: infra || (oldInfra ? emptyModel : null) }) : { version: 1, changes: [], files: [], items: [], legacy: "No prior model exists. This is an initial build, so the impact report has no prior behavior to compare." };
+    for (const setting of settingChanges(cfg, baseline?.settings)) report.items.push({ id: `setting:${setting.file.slice(9)}`, reasons: [`extraction setting changed: ${setting.file.slice(9)}`], disposition: "pending", note: "" });
+    const tools = toolsFingerprint(cfg);
+    if (baseline && baseline.tools !== tools) report.items.push({ id: "tooling", reasons: ["extractor or build tooling changed since the accepted baseline"], disposition: "pending", note: "" });
+    const versions = toolchain(cfg);
+    if (baseline && JSON.stringify(baseline.toolchain) !== JSON.stringify(versions)) report.items.push({ id: "toolchain", reasons: ["runtime or diagram tool version changed since the accepted baseline"], disposition: "pending", note: "" });
+    if (baseline && baseline.contentDigest !== sha(readFileSync(contentPath))) report.items.push({ id: "content", reasons: ["appedia content changed since the accepted baseline"], disposition: "pending", note: "" });
+    if (!baseline && oldModel) report.legacy = "This appedia has no accepted input-file history or raw model. Symbol comparisons use its built model; the first accepted baseline will start complete provenance tracking.";
+    const currentIndex = makeIndex(readContent(contentPath), code, infra);
+    const evidence = JSON.parse(readFileSync(join(pending, "test-evidence.json"), "utf8")).head.files;
+    const oldItems = new Map((previous?.items || []).map(item => [item.id, item]));
+    for (const item of report.items) {
+      const indexed = index.items.find(entry => item.id === entry.kind + ":" + entry.id);
+      let inputs;
+      if (indexed) {
+        const current = currentIndex.items.find(entry => item.id === entry.kind + ":" + entry.id);
+        const paths = [...new Set([...indexed.files, ...(current?.files || [])])].sort();
+        inputs = [indexed.digest, paths.map(path => [path, currentInventory[path] ?? (Object.hasOwn(evidence, path) ? evidence[path].sha256 : null)])];
+        // Relation changes have no source file in the impact report.
+        if (item.reasons.some(reason => reason.includes(":relations"))) inputs.push(code.relations, infra?.relations);
+      } else if (item.id.startsWith("uncovered:file:")) inputs = currentInventory[item.id.slice(15)];
+      else if (item.id.startsWith("uncovered:")) {
+        const ref = item.id.slice(10);
+        const model = ref.startsWith("infra:") ? infra : code;
+        const [pkg, ...symbol] = ref.replace(/^infra:/, "").split(".");
+        const name = symbol.join(".");
+        const data = model?.packages?.[pkg];
+        inputs = name ? data?.types?.[name] || data?.funcs?.[name] || data?.methods?.[name] : data || [model?.relations, model?.dataflow];
+      } else if (item.id.startsWith("setting:")) inputs = cfg[item.id.slice(8)];
+      else if (item.id === "tooling") inputs = tools;
+      else if (item.id === "toolchain") inputs = versions;
+      else if (item.id === "content") inputs = sha(readFileSync(contentPath));
+      item.reviewKey = sha(JSON.stringify([baseline?.acceptedAt, item.id, item.reasons, inputs]));
+      const old = oldItems.get(item.id);
+      if (old?.reviewKey === item.reviewKey && JSON.stringify(old.reasons) === JSON.stringify(item.reasons)
+          && ["updated", "unchanged", "removed"].includes(old.disposition) && String(old.note || "").trim()) {
+        item.disposition = old.disposition;
+        item.note = old.note;
+      }
+    }
+    writeFileSync(join(pending, "candidate.json"), JSON.stringify({ version: 1, settings: cfg, tools, toolchain: versions, files: currentInventory, modelDigest: sha(readFileSync(join(pending, "model.json"))), infraDigest: infra ? sha(readFileSync(join(pending, "infra.json"))) : null, reviewItemIds: report.items.map(x => x.id).sort(), git: gitInfo(repo), contentDigest: sha(readFileSync(contentPath)), preparedAt: new Date().toISOString() }, null, 2) + "\n");
+    writeReport(report);
+    const backup = mkdtempSync(join(state, "previous-prepare-"));
+    const oldPending = join(backup, "pending");
+    if (existsSync(pendingPath)) renameSync(pendingPath, oldPending);
+    try {
+      renameSync(pending, pendingPath);
+    } catch (error) {
+      if (existsSync(oldPending)) renameSync(oldPending, pendingPath);
+      throw error;
+    } finally {
+      if (!existsSync(oldPending) || existsSync(pendingPath)) rmSync(backup, { recursive: true, force: true });
+    }
+    console.log(`prepared ${report.items.length} review item(s): ${join(pendingPath, "impact.md")}`);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    rmSync(pending, { recursive: true, force: true });
+  }
 } else if (args.action === "rebuild") {
   if (!existsSync(join(pending, "candidate.json"))) fail("run --action prepare first");
   build();
@@ -199,8 +269,8 @@ if (args.action === "refresh-renderer") {
   run("node", [join(skill, "smoke.mjs"), "--site", out, "--jsdom", args.jsdom, ...("require-coverage" in args ? ["--require-coverage"] : [])]);
   mkdirSync(state, { recursive: true });
   const { code, infra } = loadModels();
-  writeFileSync(join(state, "baseline-model.json"), JSON.stringify(code));
-  if (infra) writeFileSync(join(state, "baseline-infra.json"), JSON.stringify(infra)); else rmSync(join(state, "baseline-infra.json"), { force: true });
+  writeFileSync(join(state, "baseline-model.json"), JSON.stringify(code) + "\n");
+  if (infra) writeFileSync(join(state, "baseline-infra.json"), JSON.stringify(infra) + "\n"); else rmSync(join(state, "baseline-infra.json"), { force: true });
   const cfg = candidate.settings, manifest = { version: 1, settings: cfg, tools: candidate.tools, toolchain: candidate.toolchain, git: gitInfo(repo), files: candidate.files, contentDigest: sha(readFileSync(contentPath)), models: { code: "baseline-model.json", infra: infra ? "baseline-infra.json" : null }, acceptedAt: new Date().toISOString() };
   writeFileSync(baselinePath, JSON.stringify(manifest, null, 2) + "\n");
   rmSync(pending, { recursive: true, force: true });

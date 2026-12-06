@@ -29,7 +29,7 @@ if (!args.jsdom) { console.error("usage: node scripts/selftest.mjs --jsdom <dir 
 
 const run = (cmd, argv, opts = {}) => spawnSync(cmd, argv, { encoding: "utf8", ...opts });
 const LANGS = {
-  go: () => run("go", ["run", ".", "-root", join(fx, "go"), "-out", join(work, "go.json")], { cwd: join(skill, "scripts", "extract-go") }),
+  go: () => run("go", ["run", ".", "-root", join(fx, "go"), "-out", join(work, "go.json")], { cwd: join(skill, "scripts", "extract-go"), env: { ...process.env, GOWORK: "off" } }),
   python: () => run("python3", [join(skill, "scripts", "extract-python", "extract.py"), "--root", join(fx, "python"), "--out", join(work, "python.json")]),
   ts: () => run("node", [join(skill, "scripts", "extract-ts", "extract.mjs"), "--root", join(fx, "ts"), "--out", join(work, "ts.json")]),
   // infrastructure: its site is the Go fixture's code plus this model (the Infrastructure tab)
@@ -55,6 +55,8 @@ let failures = 0;
 const fail = (what, detail) => { failures++; console.log(`  ✗ ${what}${detail ? "\n    " + detail.split("\n").join("\n    ") : ""}`); };
 const ok = what => console.log(`  ✓ ${what}`);
 
+const workspace = run("node", [join(skill, "tests", "workspace.mjs"), args.jsdom]);
+if (workspace.status === 0) ok(workspace.stdout.trim()); else fail("Go workspace regression", workspace.stderr || workspace.stdout);
 const dependencies = run("python3", [join(skill, "tests", "dependencies.py")]);
 if (dependencies.status === 0) ok("dependency collector tests"); else fail("dependency collector tests", dependencies.stderr || dependencies.stdout);
 
@@ -108,6 +110,33 @@ for (const [lang, extract] of Object.entries(LANGS)) {
   const s = run("node", [join(skill, "scripts", "smoke.mjs"), "--site", site, "--jsdom", args.jsdom]);
   if (s.status !== 0) fail("smoke", (s.stdout || s.stderr).trim());
   else ok("smoke: " + s.stdout.trim().split("\n")[0]);
+}
+
+console.log("\ntracked Python and TypeScript snapshots");
+for (const language of ["python", "ts"]) {
+  const repo = join(work, "tracked-" + language);
+  const site = join(work, "site-" + language);
+  cpSync(join(fx, language), repo, { recursive: true });
+  const git = (...argv) => run("git", ["-C", repo, ...argv]);
+  const init = git("init", "-q");
+  const add = git("add", ".");
+  const extra = language === "python" ? "scratch.py" : "src/scratch.ts";
+  writeFileSync(join(repo, extra), language === "python" ? "def scratch(): pass\n" : "export function scratch() {}\n");
+  const prepare = () => run("node", [join(skill, "scripts", "appedia.mjs"), "--action", "prepare", "--repo", repo,
+    "--out", site, "--lang", language, ...(language === "python" ? ["--python", "python3"] : [])]);
+  const pending = name => JSON.parse(readFileSync(join(site, ".maintenance", "pending", name), "utf8"));
+  const first = prepare();
+  if (init.status || add.status || first.status) { fail(language + " tracked prepare", init.stderr || add.stderr || first.stderr); continue; }
+  const before = pending("model.json");
+  if (pending("candidate.json").files[extra] || Object.values(before.packages).some(pkg => pkg.funcs.scratch)) {
+    fail(language + " excludes untracked source"); continue;
+  }
+  git("add", extra);
+  const staged = prepare();
+  if (staged.status || !pending("candidate.json").files[extra] || !Object.values(pending("model.json").packages).some(pkg => pkg.funcs.scratch)) {
+    fail(language + " includes staged source", staged.stderr); continue;
+  }
+  ok(language + " excludes untracked source until staged");
 }
 
 console.log("\nupdate pipeline");
