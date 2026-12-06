@@ -21,6 +21,8 @@ node <skill>/scripts/appedia.mjs --action rebuild --repo <repo> --test-evidence 
 node <skill>/scripts/appedia.mjs --action finalize --repo <repo> --jsdom /tmp/appedia-smoke --test-evidence <tests.json> --require-coverage
 ```
 
+Git-backed refreshes use tracked paths with their current working-tree contents. Stage new source files to include them. Go extraction follows the root `go.work`.
+
 1. On the first run, set scope with `--exclude <dirs>`, `--src <dir>` for Python/TS, and `--infra <dir>` for a Terraform root when applicable. Reuse the saved settings on later runs. See [tool setup, legacy sites, and raw builds](references/build-workflow.md).
 2. For updates, start with `impact.md`. Read the relevant `impact.json` records and source changes. Verify affected explanations, flow steps, and tests. Give each item an `updated`, `unchanged`, or `removed` disposition with a note. Rebuilds reuse the prepared inputs. Only successful finalization accepts a new baseline.
 3. For new sites, read the project docs and entry points. Author `data/content.js` from the [content guide](references/content-guide.md). Prioritize reader-facing package roles, flows for real actions and lifecycle behavior, and a short Presentation that links into the guide. Link flow steps to real symbols, show asynchronous boundaries, and fix stale references at their source.

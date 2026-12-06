@@ -5,8 +5,7 @@
 //                     [--src <dir>] [--exclude a,b] [--python "<command>"]
 //                     [--appedia <dir>] [--no-appedia] [--collect-coverage] [--rebuild]
 //
-// 1. Checks out base and head (git archive; WORKTREE copies the working tree, untracked files
-//    included) into <out>/.work, runs the language's extractor (and the Terraform one with
+// 1. Checks out base and head (git archive; WORKTREE copies tracked working-tree files) into <out>/.work, runs the language's extractor (and the Terraform one with
 //    --infra) on each side, and merges each pair into a diff model (merge.mjs).
 // 2. Lists every changed file with its hunks (files.mjs).
 // 3. When <out>/data/content.js does not exist yet, writes a first one: seeded from
@@ -17,31 +16,69 @@
 // --rebuild skips 1-3 and rebuilds from <out>/.work: use it while writing content.js.
 // --base defaults to the merge-base of HEAD with the default branch; --head to HEAD.
 import { execFileSync, spawnSync } from "node:child_process";
-import { seedTesting } from "./testing.mjs";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync, readdirSync } from "node:fs";
+import { evidencePaths, seedTesting } from "./testing.mjs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import { inventory, makeIndex, readContent } from "./impact.mjs";
+import { copyTracked, trackedPaths, inventory, makeIndex, readContent } from "./impact.mjs";
 
-const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1] && !all[i + 1].startsWith("--") ? all[i + 1] : true]] : acc), []));
+const args = {};
+const repeated = new Set(["go-env", "pre-test", "go-package", "file", "file-glob"]);
+const tokens = process.argv.slice(2);
+for (let i = 0; i < tokens.length; i++) {
+  if (!tokens[i].startsWith("--")) continue;
+  const name = tokens[i].slice(2);
+  const hasValue = tokens[i + 1] !== undefined && !tokens[i + 1].startsWith("--");
+  const value = hasValue ? tokens[++i] : true;
+  if (repeated.has(name)) {
+    if (!hasValue) { console.error(`--${name} requires a value`); process.exit(2); }
+    (args[name] ??= []).push(value);
+  } else args[name] = value;
+}
+const options = names => names.flatMap(name => (args[name] || []).flatMap(value => ["--" + name, value]));
 const skill = join(dirname(fileURLToPath(import.meta.url)), "..");
-const usage = "usage: node appediff.mjs --repo <repo> --lang go|python|ts [--base <rev>] [--head <rev>|WORKTREE] [--out <dir>] [--infra <dir>] [--src <dir>] [--exclude a,b] [--python \"<command>\"] [--appedia <dir>] [--no-appedia] [--collect-coverage] [--rebuild]";
+const usage = "usage: node appediff.mjs --repo <repo> --lang go|python|ts [--base <rev>] [--head <rev>|WORKTREE] [--out <dir>] [--infra <dir>] [--src <dir>] [--exclude a,b] [--python \"<command>\"] [--appedia <dir>] [--no-appedia] [--collect-coverage [--go-env NAME=VALUE] [--pre-test command] [--go-package pattern] [--go-tags tags]] [--file path] [--file-glob pattern] [--rebuild]";
 if (!args.repo || !["go", "python", "ts"].includes(args.lang)) { console.error(usage); process.exit(2); }
+if (!args["collect-coverage"] && ["go-env", "pre-test", "go-package", "go-tags"].some(name => args[name])) {
+  console.error("Go run options require --collect-coverage");
+  process.exit(2);
+}
 if (args["collect-coverage"] && (args.rebuild || args.lang !== "go")) {
   console.error("--collect-coverage requires a fresh Go run. Use --test-evidence to import paired profiles.");
   process.exit(2);
 }
 const repo = resolve(args.repo);
 const out = resolve(args.out || join(repo, "tmp", "appediff"));
-const appediaDir = resolve(args.appedia || join(repo, "appedia"));
+const conventional = join(repo, "appedia");
+function findAppedia() {
+  if (args["no-appedia"]) return conventional;
+  if (args.appedia) return resolve(args.appedia);
+  if (existsSync(join(conventional, "data", "content.js"))) return conventional;
+  const paths = new Set(trackedPaths(repo));
+  const tail = "/.maintenance/baseline.json";
+  const sites = [...paths].filter(path => path.endsWith(tail))
+    .map(path => path.slice(0, -tail.length))
+    .filter(path => {
+      if (!paths.has(path + "/data/content.js") || !existsSync(join(repo, path, "data", "content.js"))) return false;
+      try { return JSON.parse(readFileSync(join(repo, path, ".maintenance", "baseline.json"), "utf8")).version === 1; }
+      catch { return false; }
+    });
+  if (sites.length === 1) return join(repo, sites[0]);
+  if (sites.length > 1) console.error(`Multiple Appedia sites: ${sites.join(", ")}. Select one with --appedia <dir>.`);
+  return conventional;
+}
+const appediaDir = findAppedia();
 const appediaContent = join(appediaDir, "data", "content.js");
 const appediaManifest = join(appediaDir, ".maintenance", "baseline.json");
-const seedExclude = existsSync(appediaManifest) ? (JSON.parse(readFileSync(appediaManifest, "utf8")).settings?.exclude || "").split(",").map(s => s.trim()).filter(Boolean) : [];
+const seedExclude = !args["no-appedia"] && existsSync(appediaManifest) ? (JSON.parse(readFileSync(appediaManifest, "utf8")).settings?.exclude || "").split(",").map(s => s.trim()).filter(Boolean) : [];
 const work = join(out, ".work");
+if (args.appedia && !args["no-appedia"] && !existsSync(appediaContent)) {
+  console.error(`No Appedia content found at ${appediaContent}`);
+  process.exit(2);
+}
 // the site itself lives in the working tree: never diff it against base
 const outRel = relative(repo, out);
-const inOut = p => outRel && !outRel.startsWith("..") && (p === outRel || p.startsWith(outRel + "/"));
 const gitRaw = (...a) => execFileSync("git", ["-C", repo, ...a], { maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"] }).toString();
 const git = (...a) => gitRaw(...a).trim();
 const fail = msg => { console.error(msg); process.exit(1); };
@@ -78,8 +115,7 @@ function checkout(rev, dir) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   if (rev === "WORKTREE") {
-    const list = gitRaw("ls-files", "-co", "--exclude-standard", "-z").split("\0").filter(Boolean);
-    for (const p of list) { if (inOut(p)) continue; const src = join(repo, p); if (!existsSync(src)) continue; mkdirSync(dirname(join(dir, p)), { recursive: true }); copyFileSync(src, join(dir, p)); }
+    copyTracked(repo, dir, trackedPaths(repo), [outRel.split(sep).join("/")]);
   } else {
     const tar = execFileSync("git", ["-C", repo, "archive", rev], { maxBuffer: 1 << 30 });
     execFileSync("tar", ["-x", "-C", dir], { input: tar, maxBuffer: 1 << 30 });
@@ -88,9 +124,9 @@ function checkout(rev, dir) {
 function extract(dir, outFile) {
   const ex = typeof args.exclude === "string" ? args.exclude : "";
   const src = typeof args.src === "string" ? ["--src", args.src] : [];
-  if (args.lang === "go") return run("go", ["run", ".", "-root", dir, "-out", outFile, ...(ex ? ["-exclude", ex] : [])], { cwd: join(skill, "scripts", "extract-go") });
+  if (args.lang === "go") return run("go", ["run", ".", "-root", dir, "-source-root", repo, "-out", outFile, ...(ex ? ["-exclude", ex] : [])], { cwd: join(skill, "scripts", "extract-go"), env: { ...process.env, GOWORK: "off" } });
   if (args.lang === "python") { const [py, ...pre] = pythonCmd(); return run(py, [...pre, join(skill, "scripts", "extract-python", "extract.py"), "--root", dir, ...src, "--out", outFile, ...(ex ? ["--exclude", ex] : [])]); }
-  return run("node", [join(skill, "scripts", "extract-ts", "extract.mjs"), "--root", dir, ...src, "--out", outFile, ...(ex ? ["--exclude", ex] : [])]);
+  return run("node", [join(skill, "scripts", "extract-ts", "extract.mjs"), "--root", dir, "--typescript-root", repo, ...src, "--out", outFile, ...(ex ? ["--exclude", ex] : [])]);
 }
 const EMPTY_INFRA = { language: "hcl", module: "", packages: {}, relations: [], dataflow: [], usedBy: {} };
 if (!args.rebuild) {
@@ -103,31 +139,35 @@ if (!args.rebuild) {
     say(extract(dir, join(work, side + "-model.json")));
     const appediaRel = relative(repo, appediaDir).split(sep).join("/");
     const outSide = relative(repo, out).split(sep).join("/");
-    writeFileSync(join(work, side + "-files.json"), JSON.stringify(inventory(dir, { output: appediaRel, outputExtra: [outSide], exclude: seedExclude, snapshot: true })));
+    writeFileSync(join(work, side + "-files.json"), JSON.stringify(inventory(dir, { output: appediaRel, outputExtra: [outSide], exclude: seedExclude, snapshot: true })) + "\n");
     if (typeof args.infra === "string") {
       const tf = join(dir, args.infra);
       const has = existsSync(tf) && readdirSync(tf).some(f => f.endsWith(".tf"));
       if (has) say(run("python3", [join(skill, "scripts", "extract-terraform", "extract.py"), "--root", tf, "--out", join(work, side + "-infra.json")]));
-      else { writeFileSync(join(work, side + "-infra.json"), JSON.stringify(EMPTY_INFRA)); console.log(`${side}: no .tf files in ${args.infra}, empty infrastructure`); }
+      else { writeFileSync(join(work, side + "-infra.json"), JSON.stringify(EMPTY_INFRA) + "\n"); console.log(`${side}: no .tf files in ${args.infra}, empty infrastructure`); }
     }
-    if (side === "head") say(run("python3", [join(skill, "scripts", "dependencies.py"), "--root", dir, "--lang", args.lang, "--files", join(work, "files.json"), "--out", join(work, "dependencies.json"), "--exclude", typeof args.exclude === "string" ? args.exclude : ""]));
+    if (side === "head") say(run("python3", [join(skill, "scripts", "dependencies.py"), "--root", dir, "--source-root", repo, "--lang", args.lang, "--files", join(work, "files.json"), "--out", join(work, "dependencies.json"), "--exclude", typeof args.exclude === "string" ? args.exclude : ""]));
     const evidencePath = join(work, side + "-test-evidence.json");
-    const evidenceArgs = [join(skill, "scripts", "test-evidence.py"), "--root", dir,
+    const evidenceIgnores = [appediaRel, outSide, "tmp/appediff"].filter(path => path && path !== ".." && !path.startsWith("../"));
+    const evidenceArgs = [join(skill, "scripts", "test-evidence.py"), "--root", dir, "--snapshot",
+      ...(rev === "WORKTREE" ? ["--explicit-root", repo] : []),
       "--revision", rev === "WORKTREE" ? "WORKTREE" : git("rev-parse", rev),
-      "--out", evidencePath, "--exclude", typeof args.exclude === "string" ? args.exclude : ""];
+      "--out", evidencePath, "--source-root", repo, "--exclude", typeof args.exclude === "string" ? args.exclude : "",
+      ...evidenceIgnores.flatMap(path => ["--ignore-path", path]), "--allow-missing-files", ...options(["file", "file-glob"])];
     say(run("python3", evidenceArgs));
     const evidence = JSON.parse(readFileSync(evidencePath, "utf8"));
     if (args["collect-coverage"]) {
       const coveragePath = join(work, side + "-coverage-evidence.json");
       rmSync(coveragePath, { force: true });
       console.log(`Collecting ${side} statement coverage`);
-      const [script, ...options] = evidenceArgs;
-      const collection = spawnSync("python3", [script, ...options, "--out", coveragePath, "--run-go-coverage"], { encoding: "utf8", maxBuffer: 1 << 28 });
+      const [script, ...endpointArgs] = evidenceArgs;
+      const collection = spawnSync("python3", [script, ...endpointArgs, "--out", coveragePath, "--run-go-coverage", ...options(["go-env", "pre-test", "go-package"]), ...(typeof args["go-tags"] === "string" ? ["--go-tags", args["go-tags"]] : [])], { encoding: "utf8", maxBuffer: 1 << 28 });
       if (existsSync(coveragePath)) {
         const measured = JSON.parse(readFileSync(coveragePath, "utf8"));
         if (measured.head.fingerprint === evidence.head.fingerprint) {
           evidence.coverage = measured.coverage;
-          writeFileSync(evidencePath, JSON.stringify(evidence));
+          evidence.head = measured.head;
+          writeFileSync(evidencePath, JSON.stringify(evidence) + "\n");
         } else console.error(`Coverage source for ${side} changed after extraction. Reprepare this endpoint.`);
       }
       if (collection.status !== 0) {
@@ -137,13 +177,13 @@ if (!args.rebuild) {
     }
     const extracted = JSON.parse(readFileSync(join(work, side + "-model.json"), "utf8"));
     extracted.testFingerprints = { head: evidence.head.fingerprint };
-    writeFileSync(join(work, side + "-model.json"), JSON.stringify(extracted));
+    writeFileSync(join(work, side + "-model.json"), JSON.stringify(extracted) + "\n");
     rmSync(dir, { recursive: true, force: true });
   }
   const testBase = JSON.parse(readFileSync(join(work, "base-test-evidence.json"), "utf8"));
   const testHead = JSON.parse(readFileSync(join(work, "head-test-evidence.json"), "utf8"));
   const coverage = { base: testBase.coverage?.head, head: testHead.coverage?.head };
-  writeFileSync(join(work, "test-evidence.json"), JSON.stringify({ version: 1, collectedAt: testHead.collectedAt, base: testBase.head, head: testHead.head, coverage }));
+  writeFileSync(join(work, "test-evidence.json"), JSON.stringify({ version: 1, collectedAt: testHead.collectedAt, base: testBase.head, head: testHead.head, coverage }) + "\n");
   say(run("node", [join(skill, "scripts", "merge.mjs"), "--base", join(work, "base-model.json"), "--head", join(work, "head-model.json"), "--out", join(work, "model.json")]));
   if (typeof args.infra === "string") say(run("node", [join(skill, "scripts", "merge.mjs"), "--base", join(work, "base-infra.json"), "--head", join(work, "head-infra.json"), "--out", join(work, "infra.json")]));
   else rmSync(join(work, "infra.json"), { force: true });
@@ -166,7 +206,7 @@ if (!existsSync(contentPath)) {
   } else {
     const app = (model.module || repo.split("/").pop()).split("/").pop().toUpperCase();
     writeFileSync(contentPath, template.replace('app: "APP"', `app: ${JSON.stringify(app)}`).replace('language: "go"', `language: ${JSON.stringify(model.language)}`).replace('title: "APP · change review"', `title: ${JSON.stringify(app + " · " + files.subject)}`));
-    console.log(`content: new from the template -> ${contentPath}`);
+    console.log(`content: new from the template -> ${contentPath}${args["no-appedia"] ? "" : " (use --appedia <dir> to seed from a custom site)"}`);
   }
 }
 
@@ -258,7 +298,10 @@ function writeReviewBrief() {
   const scenarios = (content.tests?.features || []).flatMap(feature => (feature.scenarios || [])
     .filter(scenario => feature.needsReview || scenario.status === "unassessed")
     .map(scenario => {
-      const sources = (scenario.evidence || []).map(id => content.tests.evidence?.find(item => item.id === id)?.file || id);
+      const sources = (scenario.evidence || []).flatMap(id => {
+        const paths = evidencePaths(content.tests.evidence?.find(item => item.id === id));
+        return paths.length ? paths : [id];
+      });
       return `${feature.id}/${scenario.id}${sources.length ? " · " + [...new Set(sources)].join(", ") : ""}`;
     }));
   const testFiles = files.filter(file => evidence.head?.files?.[file.path] || evidence.base?.files?.[file.old || file.path]);

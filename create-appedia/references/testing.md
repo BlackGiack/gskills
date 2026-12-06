@@ -194,6 +194,14 @@ status `unassessed`, retaining `previousStatus`. Read head code and assertions,
 refresh sources/hashes/results, update conclusions, then clear `needsReview`.
 No appedia is required: author the same structure from the template.
 
+Use `files: ["tests/bruno/Read price.bru", "tests/bruno/Update price.bru"]`
+in one evidence record when a conclusion depends on a group of files. The
+group stores whole-file sources and hashes for each endpoint. Set
+`reviewedHash` to the group SHA-256 shown in the packed evidence record. It is
+computed from the sorted pairs of repository-relative path and head file hash,
+using null for a missing head file. Use the single-file form for line excerpts
+or a renamed baseline source.
+
 `reviewedHash` binds a conclusion to the source that was read. A different
 collected source hash marks the assessment stale and its linked scenarios
 unassessed. A mismatched run fingerprint or revision marks only that execution
@@ -210,37 +218,50 @@ delivery check `--require-coverage`. Report a failed or blocked run and any
 unavailable variation. Missing data stays missing.
 
 Go Appediffs use `appediff.mjs --collect-coverage` on a fresh run for both
-isolated endpoints. Rebuilds reuse those measurements. Existing Go profiles
-from the exact endpoints can also be imported:
+isolated endpoints. Rebuilds reuse those measurements. For Appedia, collect
+against the working tree after prepare, using the same exclusions:
+
+```bash
+python3 <skill>/scripts/test-evidence.py --root <repo> --out /tmp/tests.json \
+  --revision WORKTREE --exclude <same-exclusions-as-prepare> --run-go-coverage \
+  --go-env 'PROJECT_PATH={module}' --pre-test 'go generate ./internal/...'
+```
+
+Omit setup options when the project does not need them. Repeat `--go-env NAME=VALUE`
+and `--pre-test 'command args'` as needed. Setup runs from each checkout root
+with shell-style argument quoting and direct execution. In environment values,
+`{module}` expands to the module directory for tests and the checkout root for
+setup. Appediff accepts the same options with `--collect-coverage`. For Appedia
+outputs at a custom path inside the repository, also pass `--ignore-path <output>`
+with the repository-relative directory used for prepare.
+
+The default suite runs `go test -json -count=1 -timeout=3m -covermode=atomic ./...`
+once per module listed in the root `go.work`, or once at the root for a single
+module. Explicit `--go-package` patterns run from the checkout root. Use
+`--go-tags` to select build tags. The collector retains the test log and merged
+raw profile alongside the snapshot. It runs in a disposable copy, so generated
+code can support the tests. Changes to reviewed inputs invalidate the run.
+Use the project runner and profile import if your workspace needs external
+modules, non-relocatable module replacements, or unsupported checkout setup.
+
+To retain evidence alongside coverage, repeat `--file <path>` or collect
+tracked paths by quoting a repository-relative glob. For example, a Bruno suite
+with spaces in filenames can use `--file-glob 'tests/bruno/**/*.bru'`. Explicit
+`--file` paths can name artifacts produced by a coverage run. Appediff accepts
+both file options on a fresh run and collects them at each endpoint.
+
+To import an existing Go profile measured on the exact endpoint:
 
 ```bash
 python3 <skill>/scripts/test-evidence.py --root <repo> --out /tmp/tests.json \
   --coverage /tmp/coverage.out --coverage-meta /tmp/coverage-meta.json
 ```
 
-Metadata includes `command`, `collectedAt`, `scope`, `result` (`passed`/`failed`),
-`revision`, `fingerprint`, `toolchain` and collection `environment`. These must
-come from the actual run, not retroactively inferred from today's checkout.
-For a new Go Appedia measurement, run coverage from the prepared checkout with the same `--exclude` value:
-
-```bash
-python3 <skill>/scripts/test-evidence.py --root <repo> --out /tmp/tests.json \
-  --revision WORKTREE --exclude <same-exclusions-as-prepare> --run-go-coverage
-# Optional project E2E scope: --go-tags e2e --go-package ./tests/e2e/...
-```
-
-With explicit execution, `--file` can name screenshots produced by that project
-test run; they are collected afterwards. Normal read-only collection requires
-the requested files to exist already.
-
-This uses `go test -json -count=1 -timeout=3m -covermode=atomic`; it retains the
-package log and raw profile alongside the snapshot, records source fingerprints
-before/after, and rejects changes during execution. It does not instrument all
-packages transitively with `-coverpkg`. Failed runs stay failed and cannot
-produce a coverage delta. Build, prepare, rebuild and renderer refresh never
-execute this command implicitly. When updating an existing Appedia, merge its
-curated evidence files into the new snapshot, letting newly collected records
-win. Keep the new head fingerprint and coverage-run metadata as recorded.
+Metadata includes `command`, `collectedAt`, `scope`, `result`, `revision`,
+`fingerprint`, `toolchain` and the collection `environment`. Retain the
+metadata from the actual run. Appedia rebuild and finalize accept the collected
+snapshot with `--test-evidence`. Pair imported Appediff profiles using the
+`base` and `head` keys described below.
 
 For other stacks, run the project's established coverage command at each
 required endpoint. Collect endpoint metadata with `test-evidence.py` using the

@@ -39,6 +39,11 @@ node <skill>/scripts/smoke.mjs --site appedia --jsdom /tmp/appedia-smoke
 node <skill>/scripts/screenshot.mjs --site appedia --out /tmp/<app>-shots   # needs Firefox or Chrome
 ```
 
+Stage new source files before prepare. Existing tracked files use their
+current working-tree contents. Repeating prepare carries forward completed
+dispositions when their review inputs still match. Run prepare again after
+upgrading the skill, and recollect coverage if the fingerprint changes.
+
 A successful finalize stores the accepted source snapshot under `.maintenance/`.
 When the snapshot and its coverage are current, use
 `appedia.mjs --action refresh-renderer` for a renderer-only update.

@@ -133,12 +133,12 @@ function unionEdges(eb, eh, key) {
   for (const [k, e] of kb) if (!kh.has(k)) res.push({ ...e, ch: "removed" });
   return res;
 }
-out.relations = unionEdges(base.relations, head.relations, r => `${r.from}>${r.to}>${r.kind}>${r.via || ""}`);
+out.relations = unionEdges(base.relations || [], head.relations || [], r => `${r.from}>${r.to}>${r.kind}>${r.via || ""}`);
 out.dataflow = unionEdges(base.dataflow || [], head.dataflow || [], d => `${d.from}>${d.to}`);
 if (!out.dataflow.length) delete out.dataflow;
 
 const st = { added: 0, removed: 0, changed: 0, moved: 0 };
 for (const p of Object.values(out.packages)) for (const sec of SECS) for (const s of Object.values(p[sec])) if (s.ch) st[s.ch]++;
 out.diffStats = st;
-writeFileSync(args.out, JSON.stringify(out));
+writeFileSync(args.out, JSON.stringify(out) + "\n");
 console.log(`${Object.values(out.packages).filter(p => p.ch).length} packages touched; symbols: ${st.added} added, ${st.changed} changed, ${st.removed} removed, ${st.moved} moved -> ${args.out}`);

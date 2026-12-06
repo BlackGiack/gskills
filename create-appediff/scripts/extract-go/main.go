@@ -4,7 +4,7 @@
 // declaration. Standard library only (go/parser, go/ast), so it runs anywhere
 // Go 1.22+ does, without building the target module.
 //
-//	cd scripts/extract-go && go run . -root /path/to/module -out /tmp/model.json
+//	cd scripts/extract-go && GOWORK=off go run . -root /path/to/module -out /tmp/model.json
 //
 // -exclude takes a comma-separated list of directory names to skip
 // (vendor, testdata and dot-directories are always skipped).
@@ -20,6 +20,7 @@ import (
 	"go/printer"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -100,6 +101,7 @@ type Model struct {
 func main() {
 	root := flag.String("root", ".", "module root")
 	out := flag.String("out", "model.json", "output file")
+	originalRoot := flag.String("source-root", "", "original repository root for absolute workspace paths")
 	exclude := flag.String("exclude", "", "comma-separated directory names to skip")
 	flag.Parse()
 	skip := map[string]bool{"vendor": true, "testdata": true, "node_modules": true}
@@ -109,32 +111,39 @@ func main() {
 		}
 	}
 
-	mod, err := modulePath(*root)
+	rootDir, err := filepath.Abs(*root)
 	if err != nil {
 		fail(err)
 	}
-	m := &Model{Language: "go", Module: mod, Packages: map[string]*Package{}, UsedBy: map[string][]string{}}
-
-	var dirs []string
-	_ = filepath.WalkDir(*root, func(p string, d os.DirEntry, err error) error {
+	sourceRoot := rootDir
+	if *originalRoot != "" {
+		sourceRoot, err = filepath.Abs(*originalRoot)
 		if err != nil {
-			return nil
+			fail(err)
 		}
-		if d.IsDir() {
-			n := d.Name()
-			if p != *root && (strings.HasPrefix(n, ".") || skip[n]) {
-				return filepath.SkipDir
-			}
-			if p != *root {
-				// a nested go.mod is a separate module, as for go build ./...
-				if _, err := os.Stat(filepath.Join(p, "go.mod")); err == nil {
-					return filepath.SkipDir
-				}
-			}
-			dirs = append(dirs, p)
+	}
+	modules, err := workspaceModules(rootDir, sourceRoot)
+	if err != nil {
+		fail(err)
+	}
+	mod := modules[0].path
+	m := &Model{Language: "go", Module: mod, Packages: map[string]*Package{}, Relations: []Relation{}, UsedBy: map[string][]string{}}
+
+	dirs := make(map[string]string)
+	for _, module := range modules {
+		rel, _ := filepath.Rel(rootDir, module.dir)
+		if rel != "." && skippedPath(rel, skip) {
+			continue
 		}
-		return nil
-	})
+		if err := walkModule(module, skip, dirs); err != nil {
+			fail(err)
+		}
+	}
+	paths := make([]string, 0, len(dirs))
+	for dir := range dirs {
+		paths = append(paths, dir)
+	}
+	sort.Strings(paths)
 
 	fset := token.NewFileSet()
 	type parsed struct {
@@ -146,24 +155,24 @@ func main() {
 	var all []*parsed
 	byImport := map[string]*Package{}
 
-	for _, dir := range dirs {
-		entries, _ := os.ReadDir(dir)
+	for _, dir := range paths {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			fail(err)
+		}
 		var gofiles []string
 		for _, e := range entries {
 			n := e.Name()
-			if strings.HasSuffix(n, ".go") && !strings.HasSuffix(n, "_test.go") {
+			if e.Type().IsRegular() && strings.HasSuffix(n, ".go") && !strings.HasSuffix(n, "_test.go") {
 				gofiles = append(gofiles, n)
 			}
 		}
 		if len(gofiles) == 0 {
 			continue
 		}
-		rel, _ := filepath.Rel(*root, dir)
+		rel, _ := filepath.Rel(rootDir, dir)
 		rel = filepath.ToSlash(rel)
-		imp := mod
-		if rel != "." {
-			imp = mod + "/" + rel
-		}
+		imp := dirs[dir]
 		p := &parsed{srcs: map[*ast.File][]byte{}, names: map[*ast.File]string{}}
 		p.pkg = &Package{Path: rel, ImportPath: imp, Types: map[string]*Type{}, Funcs: map[string]*Func{}, Methods: map[string]*Func{}, Imports: []string{}}
 		sort.Strings(gofiles)
@@ -500,7 +509,7 @@ func main() {
 	}
 
 	b, _ := json.MarshalIndent(m, "", " ")
-	if err := os.WriteFile(*out, b, 0o644); err != nil {
+	if err := os.WriteFile(*out, append(b, '\n'), 0o644); err != nil {
 		fail(err)
 	}
 	nt, nf := 0, 0
@@ -696,17 +705,133 @@ func dedupe(v []string) []string {
 	return out
 }
 
-func modulePath(root string) (string, error) {
-	b, err := os.ReadFile(filepath.Join(root, "go.mod"))
-	if err != nil {
-		return "", err
+type workspaceModule struct {
+	dir  string
+	path string
+}
+
+func workspaceModules(root, originalRoot string) ([]workspaceModule, error) {
+	file := filepath.Join(root, "go.work")
+	uses := []string{"."}
+	if _, err := os.Stat(file); err == nil {
+		var workspace struct {
+			Use []struct{ DiskPath string }
+		}
+		if err := goConfig(root, "work", file, &workspace); err != nil {
+			return nil, err
+		}
+		uses = nil
+		for _, use := range workspace.Use {
+			uses = append(uses, use.DiskPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, "module ") {
-			return strings.TrimSpace(strings.TrimPrefix(l, "module ")), nil
+
+	var modules []workspaceModule
+	seenDirs := map[string]bool{}
+	seenPaths := map[string]bool{}
+	for _, use := range uses {
+		dir := use
+		if filepath.IsAbs(use) {
+			rel, err := filepath.Rel(originalRoot, use)
+			if err != nil || outsideRoot(rel) {
+				fmt.Fprintf(os.Stderr, "warning: Go workspace module outside the repository: %s\n", use)
+				continue
+			}
+			dir = filepath.Join(root, rel)
+		} else {
+			dir = filepath.Join(root, use)
+		}
+		rel, err := filepath.Rel(root, dir)
+		if err != nil || outsideRoot(rel) {
+			fmt.Fprintf(os.Stderr, "warning: Go workspace module outside the repository: %s\n", use)
+			continue
+		}
+		if seenDirs[dir] {
+			continue
+		}
+		path, err := modulePath(dir)
+		if err != nil {
+			return nil, fmt.Errorf("workspace module %s: %w", use, err)
+		}
+		if seenPaths[path] {
+			return nil, fmt.Errorf("duplicate Go workspace module path %q", path)
+		}
+		seenDirs[dir], seenPaths[path] = true, true
+		modules = append(modules, workspaceModule{dir: dir, path: path})
+	}
+	if len(modules) == 0 {
+		return nil, fmt.Errorf("no Go workspace modules inside %s", root)
+	}
+	sort.Slice(modules, func(i, j int) bool {
+		return modules[i].dir < modules[j].dir
+	})
+	return modules, nil
+}
+
+func outsideRoot(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func skippedPath(path string, skip map[string]bool) bool {
+	for _, part := range strings.Split(path, string(filepath.Separator)) {
+		if strings.HasPrefix(part, ".") || skip[part] {
+			return true
 		}
 	}
-	return "", fmt.Errorf("no module line in go.mod")
+	return false
+}
+
+func walkModule(module workspaceModule, skip map[string]bool, dirs map[string]string) error {
+	return filepath.WalkDir(module.dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			return nil
+		}
+		importPath := module.path
+		if path != module.dir {
+			if skippedPath(entry.Name(), skip) {
+				return filepath.SkipDir
+			}
+			if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+				return filepath.SkipDir
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+			rel, _ := filepath.Rel(module.dir, path)
+			importPath += "/" + filepath.ToSlash(rel)
+		}
+		dirs[path] = importPath
+		return nil
+	})
+}
+
+func goConfig(dir, kind, file string, config any) error {
+	cmd := exec.Command("go", kind, "edit", "-json", file)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
+	output, err := cmd.Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			return fmt.Errorf("read %s: %s", file, bytes.TrimSpace(exit.Stderr))
+		}
+		return fmt.Errorf("read %s: %w", file, err)
+	}
+	return json.Unmarshal(output, config)
+}
+
+func modulePath(root string) (string, error) {
+	var config struct{ Module *struct{ Path string } }
+	if err := goConfig(root, "mod", filepath.Join(root, "go.mod"), &config); err != nil {
+		return "", err
+	}
+	if config.Module == nil || config.Module.Path == "" {
+		return "", fmt.Errorf("no module directive in %s", filepath.Join(root, "go.mod"))
+	}
+	return config.Module.Path, nil
 }
 
 func fail(err error) {

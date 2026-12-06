@@ -262,6 +262,7 @@ def main():
         model["usedBy"][k] = sorted(set(model["usedBy"][k]))
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(model, fh, indent=1)
+        fh.write("\n")
     nt = sum(len(p["types"]) for p in model["packages"].values())
     print(f'{len(model["packages"])} service areas, {nt} blocks, {len(model["relations"])} relations, {len(model["dataflow"])} data-flow links -> {args.out}')
 

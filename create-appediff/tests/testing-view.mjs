@@ -31,6 +31,7 @@ const snapshot = { version: 1, head: { revision: 'head', fingerprint: 'head', fi
 const authored = { scope: 'Fictional fixture', evidence: [
   { id: 'existing', name: 'Existing order regression', method: 'automated', file: 'order_test.go', line: 1, endLine: 3, base: { line: 2, endLine: 4 }, proves: 'Checks order contents', limits: 'Repository stub', result: { status: 'passed', command: 'go test ./...', at: '2026-11-01', fingerprint: 'head' } },
   { id: 'new', name: 'New order regression', method: 'automated', file: 'new_test.go', proves: 'Checks new validation', limits: 'Only one invalid case' },
+  { id: 'group', name: 'Order suite', method: 'automated', files: ['order_test.go', 'tests/Read price.bru'], proves: 'Checks the workflow', limits: 'One path through the app' },
   { id: 'manual', name: 'Form observation', method: 'manual', file: 'review.md', proves: 'Observed fields', limits: 'One image', integration: 'fallback', fallbackReason: 'Fixture has no E2E runner' }
 ], captures: [{ id: 'form', title: 'Fixture form', state: 'Empty', file: 'form.png', observation: 'Labels visible', limits: 'Synthetic image fixture only', evidence: ['manual'], size: [80,24], unit: 'cells' }], features: [
   { id: 'orders', title: 'Place <orders>', summary: 'Validate and save orders', change: 'changed', scenarios: [
@@ -40,6 +41,7 @@ const authored = { scope: 'Fictional fixture', evidence: [
     { id: 'other', title: 'Other state', summary: 'Not reviewed', dimension: 'behavior', status: 'unassessed', flows: [], evidence: [] }
   ] }, { id: 'shipping', title: 'Ship orders', summary: 'Shipment', scenarios: [] }
 ] };
+snapshot.head.files['tests/Read price.bru'] = record('run read price');
 const prepared = prepareTesting(authored, snapshot, { flows: { [flow]: {} }, isDiff: !!w.APPEDIA_DIFF }); assert.deepEqual(prepared.errors, []);
 w.APPEDIA_MODEL.testing = prepared.data; w.APPEDIA_TEST_UI.render('tests');
 assert.equal(d.querySelectorAll('.test-feature-row').length, 2); assert(!d.querySelector('.test-feature-row orders'));
@@ -50,6 +52,10 @@ d.querySelector('[data-dimension="layout"]').click(); assert.equal(d.querySelect
 await go('tests-orders/saved'); assert(d.getElementById('scenario-saved').open);
 if (w.APPEDIA_DIFF) { const select = d.querySelector('[aria-label="Filter scenarios by test change"]'); select.value='unchanged';select.dispatchEvent(new w.Event('change'));assert.equal(d.querySelectorAll('.test-scenario').length,1); }
 await go('tests-source-existing'); assert(d.querySelector('.test-source').textContent.includes('checkOrder')); assert.equal(w.APPEDIA_MODEL.testing.evidence[0].change,'unchanged');
+await go('tests-source-group');
+assert.deepEqual([...d.querySelectorAll('#mode-tests h3')].map(node => node.textContent), ['order_test.go', 'tests/Read price.bru']);
+assert.match(d.querySelector('#mode-tests').textContent, /run read price/);
+if (w.APPEDIA_DIFF) assert.match(d.querySelector('#mode-tests').textContent, /Baseline SHA-256/);
 await go('tests-capture-form'); assert(d.querySelector('.test-full-capture img').src.startsWith('data:image/png')); assert.match(d.querySelector('#mode-tests').textContent,/No automated image assertion/);
 if (Object.keys(w.APPEDIA_CONTENT.flows || {}).length) {
   await go('flow-'+flow); assert.equal(d.querySelectorAll('.test-flow-scenario').length,3);

@@ -109,15 +109,25 @@
           h('section', {}, h('h2', { text: 'Evidence and execution' }), ...related.map(e => h('div', { class: 'test-evidence-index' }, method(e), change(e, true), link(e.name, 'tests-source-' + e.id), h('small', { text: e.assessmentStale ? 'Source needs review' : e.resultStale ? 'Run belongs to an earlier endpoint' : e.result?.status || 'Not run / not recorded' })))),
           h('section', {}, h('h2', { text: 'Assessment scope' }), p(f.scope || data().scope || 'Only the listed scenarios have been assessed.'), p('A test run, a source assessment and a screenshot observation describe different evidence.')))));
   }
+  function groupedSourceFiles(sources, diff) {
+    return sources.map(item => h('section', {}, h('h3', { text: item.file }),
+        ...(diff && window.APPEDIA_DIFF.files.some(f => f.path === item.file) ? [link('Open test file diff →', 'file-' + item.file)] : []),
+        item.source == null ? p('No head source text was collected.') : h('pre', { class: 'test-source' }, h('code', { text: item.source })),
+        item.sha256 ? p('Source SHA-256: ' + item.sha256) : null,
+        diff && item.baseSha256 ? h('details', {}, h('summary', { text: 'Source at baseline' }),
+          item.baseSource == null ? p('No baseline source text was collected.') : h('pre', { class: 'test-source' }, h('code', { text: item.baseSource })),
+          p('Baseline SHA-256: ' + item.baseSha256)) : null));
+  }
   function source(root, id) {
     const e = evidence(id), f = data().features.find(f => f.scenarios.some(s => s.evidence.includes(id)));
     if (!e) { root.append(h('h1', { text: 'Evidence not found' })); return; }
-    root.append(link('← ' + (f?.title || 'Features'), f ? 'tests-' + f.id : 'tests', 'test-back'), method(e), ...(diff ? [h('span', {}, change(e, true))] : []), h('h1', { class: 'test-source-title', text: e.name }), ...(e.kind ? [h('div', { class: 'test-kicker', text: e.kind })] : []), p((e.file || 'No source file recorded') + (e.file ? ':' + e.line : '')), field('What it establishes', e.proves), field('Evidence limit', e.limits),
+    const grouped = Array.isArray(e.files) && Array.isArray(e.sources);
+    root.append(link('← ' + (f?.title || 'Features'), f ? 'tests-' + f.id : 'tests', 'test-back'), method(e), ...(diff ? [h('span', {}, change(e, true))] : []), h('h1', { class: 'test-source-title', text: e.name }), ...(e.kind ? [h('div', { class: 'test-kicker', text: e.kind })] : []), grouped ? null : p((e.file || 'No source file recorded') + (e.file ? ':' + e.line : '')), field('What it establishes', e.proves), field('Evidence limit', e.limits),
       field('Execution provenance', e.result?.fingerprint ? (e.resultStale ? 'Does not match this collected endpoint' : 'Recorded source fingerprint supplied') : 'Source fingerprint not recorded; do not attribute the result to this endpoint.'), field('Execution result', e.result ? `${e.result.status} · ${date(e.result.at)} · ${e.result.scope || 'result scope not recorded'}` : 'Not run / not recorded'), ...(e.result?.command ? [h('pre', { class: 'test-command' }, h('code', { text: e.result.command }))] : []),
       ...(e.integration === 'fallback' || e.method === 'scripted' ? [field('Fallback reason', e.fallbackReason)] : []), ...(e.assessmentStale ? [field('Needs review', 'Recorded source differs from the reviewed file.')] : []),
       ...(diff && window.APPEDIA_DIFF.files.some(f => f.path === e.file) ? [link('Open test file diff →', 'file-' + e.file)] : []), h('h2', { text: 'Recorded source' }),
-      ...(e.source == null ? [p('Source has not been collected. No code snapshot is being inferred.')] : [h('pre', { class: 'test-source' }, ...e.source.split('\n').map((line, i) => h('span', { class: 'test-code-line' }, h('span', { class: 'test-line-number', 'aria-hidden': 'true', text: e.line + i }), h('code', { text: line || ' ' })))), p('Source SHA-256: ' + e.sha256)]),
-      ...(diff ? [h('details', { class: 'test-base-source' }, h('summary', { text: 'Source at baseline' }), e.baseSource == null ? p('No corresponding baseline excerpt was collected.') : h('pre', { class: 'test-source' }, h('code', { text: e.baseSource }))), p('Test change basis: ' + e.changeBasis + '. Unchanged bodies can still depend on changed helpers or fixtures.')] : []));
+      ...(grouped ? groupedSourceFiles(e.sources, diff) : e.source == null ? [p('Source has not been collected. No code snapshot is being inferred.')] : [h('pre', { class: 'test-source' }, ...e.source.split('\n').map((line, i) => h('span', { class: 'test-code-line' }, h('span', { class: 'test-line-number', 'aria-hidden': 'true', text: e.line + i }), h('code', { text: line || ' ' })))), p('Source SHA-256: ' + e.sha256)]),
+      ...(diff && !grouped ? [h('details', { class: 'test-base-source' }, h('summary', { text: 'Source at baseline' }), e.baseSource == null ? p('No corresponding baseline excerpt was collected.') : h('pre', { class: 'test-source' }, h('code', { text: e.baseSource }))), p('Test change basis: ' + e.changeBasis + '. Unchanged bodies can still depend on changed helpers or fixtures.')] : []));
   }
   function captureView(root, id) {
     const c = capture(id), f = data().features.find(f => f.scenarios.some(s => s.captures.includes(id)));
